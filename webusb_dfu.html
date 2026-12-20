@@ -239,6 +239,7 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
     <div class="btn-row" style="margin-top: 6px;">
       <button id="btnDoUpload" class="btn-flash">Upload</button>
       <button id="btnSaveBin" class="btn-save">Save as BIN</button>
+      <button id="btnSaveHex" class="btn-save">Save as HEX</button>
     </div>
   </div>
   <div class="progress-bar">
@@ -353,6 +354,7 @@ const btnVerify = $('btnVerify');
 const btnUpload = $('btnUpload');
 const btnDoUpload = $('btnDoUpload');
 const btnSaveBin = $('btnSaveBin');
+const btnSaveHex = $('btnSaveHex');
 
 let dfu = null;
 let firmwareImage = null;
@@ -786,7 +788,7 @@ const file_format = [
   { ext: ['bin'], name: 'Binary', parser: parseBinFile },
   { ext: ['dfu'], name: 'DFU', parser: parseDfuFile },
   { ext: ['elf'], name: 'Executable and Linkable Format', parser: parseElfFile },
-  { ext: ['hex'], name: 'Intel HEX', parser: parseHexFile },
+  { ext: ['hex'], name: 'Intel HEX', parser: parseHexFile, writer: toIntelHex },
   { ext: ['srec', 's19', 's28', 's37'], name: 'Motorola S-Record', parser: parseSrecFile }
 ];
 function getSupportedExtensions() {return file_format.flatMap(f => f.ext).join(', ');}
@@ -1009,7 +1011,7 @@ function parseHexFile(buffer, image) {
       case 'data': image.addBlock(0, baseAddr + addr, bytes.subarray(4, 4 + len)); dataRecords++; break;
       case 'eof': eof = true; break;
       case 'extseg': baseAddr = getU16be(bytes, 4) << 4; break;
-      case 'extlin': baseAddr = getU16be(bytes, 4) <<16; break;
+      case 'extlin': baseAddr = getU16be(bytes, 4) * 0x10000; break; // not <<16: that goes negative for >= 0x8000
       case 'lin_ep': entry = getU32be(bytes, 4); break;
       case 'seg_ep': entry =(getU16be(bytes, 4)<<4)+getU16be(bytes, 6); break;
     }
@@ -1019,6 +1021,36 @@ function parseHexFile(buffer, image) {
   if (!eof) log('HEX: EOF record not found', 'w');
   if (entry !== null) image.addInfo('Entry point', getEntry(entry));
   log(`HEX: ${dataRecords} records, ${toSize(image.totalBytes)}`, 'i');
+}
+
+// Intel HEX encoder (counterpart of parseHexFile): blocks [{address, data}] -> text.
+// Emits data (00), extended linear address (04) and EOF (01) records, 16 data bytes per record,
+// never crossing a 64 KB boundary.
+const HEX_DATA = 0x00, HEX_EOF = 0x01, HEX_EXTLIN = 0x04;
+function toIntelHex(blocks) {
+  const h2 = v => (v & 0xFF).toString(16).toUpperCase().padStart(2, '0');
+  const h4 = v => (v & 0xFFFF).toString(16).toUpperCase().padStart(4, '0');
+  const rec = (addr16, type, bytes) => {
+    let sum = bytes.length + (addr16 >> 8) + (addr16 & 0xFF) + type;
+    let s = ':' + h2(bytes.length) + h4(addr16) + h2(type);
+    for (const b of bytes) { s += h2(b); sum += b; }
+    return s + h2((0x100 - (sum & 0xFF)) & 0xFF);
+  };
+  const lines = [];
+  let upper = -1; // currently emitted upper 16 address bits
+  for (const blk of [...blocks].sort((a, b) => a.address - b.address)) {
+    if (blk.address + blk.data.length > 0x100000000) throw new Error('Address exceeds 32-bit range for Intel HEX');
+    for (let off = 0; off < blk.data.length; ) {
+      const addr = blk.address + off;
+      const hi = Math.floor(addr / 0x10000), lo = addr & 0xFFFF;
+      if (hi !== upper) { lines.push(rec(0, HEX_EXTLIN, [hi >> 8, hi & 0xFF])); upper = hi; }
+      const n = Math.min(16, blk.data.length - off, 0x10000 - lo);
+      lines.push(rec(lo, HEX_DATA, blk.data.subarray(off, off + n)));
+      off += n;
+    }
+  }
+  lines.push(rec(0, HEX_EOF, []));
+  return lines.join('\r\n') + '\r\n';
 }
 
 // Motorola S-Record Parser
@@ -1375,6 +1407,21 @@ async function saveAsBin() {
   }
 }
 
+async function saveAsHex() {
+  if (!firmwareImage) return;
+  const blocks = firmwareImage.targets[0]?.blocks;
+  if (!blocks || !blocks.length) return;
+  try {
+    const fmt = file_format.find(f => f.writer && f.ext[0] === 'hex');
+    const name = firmwareImage.fileName.replace(/\.[^./\\]+$/, '') + '.' + fmt.ext[0];
+    const saved = await saveFile(fmt.writer(blocks), name, fmt.name, ['.' + fmt.ext[0]]);
+    const size = blocks.reduce((n, b) => n + b.data.length, 0);
+    if (saved) log(`Saved: ${saved}, size: ${toSize(size)}`, 's');
+  } catch (err) {
+    log(`Save error: ${err.message}`, 'e');
+  }
+}
+
 async function copyToClipboard() {
   if (!firmwareImage) return;
   const block = firmwareImage.targets[0].blocks[0];
@@ -1420,6 +1467,7 @@ function updateUI() {
   btnVerify.disabled = state;
 
   btnSaveBin.disabled = !(firmwareImage && firmwareImage.totalBlocks() === 1); // Alow save only one block in bin file
+  btnSaveHex.disabled = !(firmwareImage && firmwareImage.targets[0] && firmwareImage.targets[0].blocks.length > 0);
 
   uPanel.style.display = uPanelShow ? 'block' : 'none';
   btnUpload.ariaPressed = uPanelShow;
@@ -1450,6 +1498,7 @@ fileInput.addEventListener('change', (e) => {loadFile(e.target.files[0]); fileIn
 btnUpload.addEventListener('click', () => {uPanelShow = !uPanelShow; updateUI();});
 btnDoUpload.addEventListener('click', doUpload);
 btnSaveBin.addEventListener('click', saveAsBin);
+btnSaveHex.addEventListener('click', saveAsHex);
 uStart.addEventListener('change', updateUploadSize);
 uEnd.addEventListener('change', updateUploadSize);
 
@@ -1520,7 +1569,7 @@ updateUploadRange();
    <li>Data loaded as 'Device Dump' image with format 'bin'</li>
   </ul>
  </li>
- <li><b>Save Dump:</b> Click "Save as BIN" to export firmware
+ <li><b>Save Dump:</b> Click "Save as BIN" or "Save as HEX" (Intel HEX with the device addresses) to export firmware
   <ul>
    <li>Choose file name and location</li>
    <li>File saved with device address and size in name</li>
